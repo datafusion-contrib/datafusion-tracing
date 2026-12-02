@@ -1,0 +1,53 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
+
+//! Run with `cargo run --example metrics_prometheus`.
+//! Demonstrates registering `PrometheusMetricsCollector` with an application-owned registry.
+
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionContext;
+use datafusion_tracing::metrics_export::{MetricsExporter, PrometheusMetricsCollector};
+use prometheus_client::{encoding::text::encode, registry::Registry};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let exporter = MetricsExporter::new();
+    let mut registry = Registry::default();
+    registry
+        .register_collector(Box::new(PrometheusMetricsCollector::new(exporter.clone())));
+
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_physical_optimizer_rule(exporter.optimizer_rule())
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+
+    let plan = ctx
+        .sql("SELECT SUM(value) FROM (VALUES (1), (2), (3)) AS numbers(value)")
+        .await?
+        .create_physical_plan()
+        .await?;
+    datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?;
+
+    // Scrape refreshes live native counters even while the physical plan is still alive.
+    let mut body = String::new();
+    encode(&mut body, &registry)?;
+    print!("{body}");
+    Ok(())
+}

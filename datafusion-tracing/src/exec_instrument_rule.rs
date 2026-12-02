@@ -18,6 +18,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 use crate::instrumented_exec::{InstrumentedExec, SpanCreateFn};
+use crate::metrics_export::MetricsExporter;
 use crate::options::InstrumentationOptions;
 use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -45,13 +46,24 @@ pub fn new_instrument_rule(
         })
     });
     Arc::new(InstrumentRule {
-        span_create_fn,
+        span_create_fn: Some(span_create_fn),
         options,
     })
 }
 
+pub(crate) fn new_metrics_only_rule(
+    exporter: MetricsExporter,
+) -> Arc<dyn PhysicalOptimizerRule + Send + Sync> {
+    Arc::new(InstrumentRule {
+        span_create_fn: None,
+        options: InstrumentationOptions::builder()
+            .metrics_exporter(exporter)
+            .build(),
+    })
+}
+
 struct InstrumentRule {
-    span_create_fn: Arc<SpanCreateFn>,
+    span_create_fn: Option<Arc<SpanCreateFn>>,
     options: InstrumentationOptions,
 }
 
