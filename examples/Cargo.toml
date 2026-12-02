@@ -35,12 +35,22 @@ workspace = true
 name = "otlp"
 path = "otlp.rs"
 
+[[example]]
+name = "metrics_snapshot"
+path = "metrics_snapshot.rs"
+
+[[example]]
+name = "metrics_prometheus"
+path = "metrics_prometheus.rs"
+
 [dependencies]
 datafusion = { workspace = true, features = ["parquet", "nested_expressions"] }
+datafusion-tracing = { workspace = true, features = ["prometheus"] }
 integration-utils = { path = "../integration-utils" }
 opentelemetry = { version = "0.31", features = ["trace"] }
 opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio", "rt-tokio-current-thread"] }
+prometheus-client = "0.25"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing = { workspace = true }
 tracing-opentelemetry = { version = "0.32", features = ["default"] }

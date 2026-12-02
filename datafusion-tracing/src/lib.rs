@@ -121,6 +121,39 @@
 //!
 //! A more complete example can be found in the [examples directory](https://github.com/datafusion-contrib/datafusion-tracing/tree/main/examples).
 //!
+//! ## Exporting Execution Metrics
+//!
+//! [`metrics_export::MetricsExporter`] exports cumulative operator counters
+//! independently of tracing spans—either standalone via
+//! [`MetricsExporter::optimizer_rule`](metrics_export::MetricsExporter::optimizer_rule)
+//! or alongside tracing spans via
+//! [`InstrumentationOptions::builder().metrics_exporter(...)`](InstrumentationOptions).
+//!
+//! Optional feature flags provide backend adapters:
+//! - `prometheus`: `metrics_export::PrometheusMetricsCollector` for `prometheus-client` registries
+//! - `metrics`: `metrics_export::RecorderMetricsSink` for `metrics::Recorder` implementations
+//! - `opentelemetry`: `metrics_export::OpenTelemetryMetricsSink` for OpenTelemetry meters
+//!
+//! ```rust
+//! use datafusion::{execution::SessionStateBuilder, prelude::*};
+//! use datafusion_tracing::metrics_export::MetricsExporter;
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> datafusion::error::Result<()> {
+//! let exporter = MetricsExporter::new();
+//! let state = SessionStateBuilder::new()
+//!     .with_default_features()
+//!     .with_physical_optimizer_rule(exporter.optimizer_rule())
+//!     .build();
+//! let ctx = SessionContext::new_with_state(state);
+//! ctx.sql("SELECT 1").await?.collect().await?;
+//!
+//! let snapshot = exporter.snapshot();
+//! assert!(!snapshot.is_empty());
+//! # Ok(())
+//! # }
+//! ```
+//!
 
 // Execution plan instrumentation (wraps ExecutionPlan nodes with tracing)
 mod exec_instrument_macros;
@@ -133,6 +166,7 @@ mod rule_instrumentation_macros;
 
 // Shared utilities
 mod metrics;
+pub mod metrics_export;
 mod node;
 mod options;
 mod planner;

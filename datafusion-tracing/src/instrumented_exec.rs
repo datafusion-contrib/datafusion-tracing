@@ -19,6 +19,7 @@
 
 use crate::{
     metrics::{MetricsRecorder, MetricsRecordingStream},
+    metrics_export::{ExecutionMetric, PlanMetrics},
     node::{NodeRecorder, NodeRecordingStream},
     options::InstrumentationOptions,
     preview::{PreviewFn, PreviewRecorder, PreviewRecordingStream},
@@ -71,6 +72,7 @@ pub struct InstrumentedExec {
     inner: Arc<dyn ExecutionPlan>,
 
     record_metrics: bool,
+    export_metrics: Option<Arc<PlanMetrics>>,
 
     preview_limit: usize,
     preview_fn: Option<Arc<PreviewFn>>,
@@ -84,8 +86,9 @@ pub struct InstrumentedExec {
     /// group.
     recorders: Arc<Mutex<Vec<Arc<ExecutionRecorders>>>>,
 
-    /// Function to create and initialize tracing spans.
-    span_create_fn: Arc<SpanCreateFn>,
+    /// Optional function to create and initialize tracing spans.
+    /// `None` when created in metrics-only mode via `MetricsExporter::optimizer_rule`.
+    span_create_fn: Option<Arc<SpanCreateFn>>,
 }
 
 impl Debug for InstrumentedExec {
@@ -97,15 +100,20 @@ impl Debug for InstrumentedExec {
 }
 
 impl InstrumentedExec {
-    /// Creates a new `InstrumentedExec` that wraps an execution plan with tracing and metrics.
-    pub fn new(
+    /// Creates a new `InstrumentedExec` that wraps an execution plan with tracing and/or metrics export.
+    pub(crate) fn new(
         inner: Arc<dyn ExecutionPlan>,
-        span_create_fn: Arc<SpanCreateFn>,
+        span_create_fn: Option<Arc<SpanCreateFn>>,
         options: &InstrumentationOptions,
     ) -> InstrumentedExec {
+        let export_metrics = options
+            .metrics_exporter
+            .as_ref()
+            .map(|exporter| exporter.track(inner.clone()));
         Self {
             inner,
             record_metrics: options.record_metrics,
+            export_metrics,
             preview_limit: options.preview_limit,
             preview_fn: options.preview_fn.clone(),
             recorders: Arc::new(Mutex::new(Vec::new())),
@@ -123,6 +131,10 @@ impl InstrumentedExec {
             self.span_create_fn.clone(),
             &InstrumentationOptions {
                 record_metrics: self.record_metrics,
+                metrics_exporter: self
+                    .export_metrics
+                    .as_ref()
+                    .map(|metrics| metrics.exporter()),
                 preview_limit: self.preview_limit,
                 preview_fn: self.preview_fn.clone(),
                 custom_fields: HashMap::new(), // custom fields are not used by `InstrumentedExec`, only by the higher-level `instrument_with_spans` macro family
@@ -134,24 +146,29 @@ impl InstrumentedExec {
     ///
     /// The stream is reserved before calling `inner.execute` so concurrent
     /// callers cannot observe an idle recorder group and clear or reuse it
-    /// incorrectly.
+    /// incorrectly. Returns `None` when tracing spans, span metrics, and previews
+    /// are all disabled.
     fn reserve_recorders(
         &self,
-        context: Arc<TaskContext>,
+        context: &Arc<TaskContext>,
         partition: usize,
-    ) -> Arc<ExecutionRecorders> {
+    ) -> Option<Arc<ExecutionRecorders>> {
+        let span_create_fn = self.span_create_fn.as_ref()?;
         let parent_span_id = Span::current().id();
 
         let mut groups = self.recorders.lock().unwrap();
         for recorders in groups.iter() {
-            if recorders.is_same_execution(parent_span_id.as_ref(), &context)
+            if recorders.is_same_execution(parent_span_id.as_ref(), context)
                 && recorders.try_reserve_partition(partition)
             {
-                return recorders.clone();
+                return Some(recorders.clone());
             }
         }
 
-        let span = self.create_populated_span();
+        let span = self.create_populated_span(span_create_fn.as_ref());
+        if span.is_disabled() && !self.record_metrics && self.preview_limit == 0 {
+            return None;
+        }
         let preview_recorder = (self.preview_limit > 0).then(|| {
             let partition_count = self.inner.output_partitioning().partition_count();
             PreviewRecorder::builder(span.clone(), partition_count)
@@ -162,7 +179,7 @@ impl InstrumentedExec {
         let recorders = Arc::new(ExecutionRecorders::new(
             Arc::downgrade(&self.recorders),
             parent_span_id,
-            context,
+            context.clone(),
             partition,
             NodeRecorder::new(self.inner.clone(), span.clone()),
             self.record_metrics
@@ -170,7 +187,7 @@ impl InstrumentedExec {
             preview_recorder,
         ));
         groups.push(recorders.clone());
-        recorders
+        Some(recorders)
     }
 
     /// Wraps the given stream so recorder state for this partition is released
@@ -180,7 +197,11 @@ impl InstrumentedExec {
         inner_stream: SendableRecordBatchStream,
         recorders: Arc<ExecutionRecorders>,
     ) -> SendableRecordBatchStream {
-        Box::pin(ExecutionRecordingStream::new(inner_stream, recorders))
+        Box::pin(ExecutionRecordingStream::new(
+            inner_stream,
+            Some(recorders),
+            self.export_metrics.clone(),
+        ))
     }
 
     /// Wraps the given stream with a completion recorder so fields that are only
@@ -220,8 +241,11 @@ impl InstrumentedExec {
     }
 
     /// Creates a tracing span populated with metadata about the execution plan.
-    fn create_populated_span(&self) -> Span {
-        let span = self.span_create_fn.as_ref()();
+    fn create_populated_span(&self, span_create_fn: &SpanCreateFn) -> Span {
+        let span = span_create_fn();
+        if span.is_disabled() {
+            return span;
+        }
 
         span.record("otel.name", field::display(self.inner.name()));
         span.record(
@@ -456,17 +480,44 @@ impl ExecutionPlan for InstrumentedExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let recorders = self.reserve_recorders(context.clone(), partition);
-        let span = recorders.span();
+        if let Some(metrics) = &self.export_metrics {
+            metrics.add(ExecutionMetric::StreamsStarted);
+        }
 
-        let inner_stream = match span.in_scope(|| self.inner.execute(partition, context))
-        {
+        let recorders = self.reserve_recorders(&context, partition);
+        let execute_result = match &recorders {
+            Some(recorders) => recorders
+                .span()
+                .in_scope(|| self.inner.execute(partition, context)),
+            None => self.inner.execute(partition, context),
+        };
+
+        let inner_stream = match execute_result {
             Ok(stream) => stream,
             Err(error) => {
-                recorders.cancel_stream(partition);
+                if let Some(metrics) = &self.export_metrics {
+                    metrics.add(ExecutionMetric::StreamsFailed);
+                }
+                if let Some(recorders) = &recorders {
+                    recorders.cancel_stream(partition);
+                }
                 return Err(error);
             }
         };
+
+        let Some(recorders) = recorders else {
+            // Tracing spans, span metrics, and previews are all disabled.
+            if self.export_metrics.is_some() {
+                return Ok(Box::pin(ExecutionRecordingStream::new(
+                    inner_stream,
+                    None,
+                    self.export_metrics.clone(),
+                )));
+            }
+            return Ok(inner_stream);
+        };
+
+        let span = recorders.span();
 
         // Wrap the stream with node recording so `datafusion.node` is recorded only after
         // completion, once it is fully qualified.
@@ -584,14 +635,27 @@ impl ExecutionRecorders {
 
 #[pin_project(PinnedDrop)]
 struct ExecutionRecordingStream {
+    // Field order matters: `inner` must drop before `export_metrics` so inner
+    // streams can finalize native counters before `PlanMetrics::drop` samples them.
     #[pin]
     inner: SendableRecordBatchStream,
-    recorders: Arc<ExecutionRecorders>,
+    recorders: Option<Arc<ExecutionRecorders>>,
+    export_metrics: Option<Arc<PlanMetrics>>,
+    finished: bool,
 }
 
 impl ExecutionRecordingStream {
-    fn new(inner: SendableRecordBatchStream, recorders: Arc<ExecutionRecorders>) -> Self {
-        Self { inner, recorders }
+    fn new(
+        inner: SendableRecordBatchStream,
+        recorders: Option<Arc<ExecutionRecorders>>,
+        export_metrics: Option<Arc<PlanMetrics>>,
+    ) -> Self {
+        Self {
+            inner,
+            recorders,
+            export_metrics,
+            finished: false,
+        }
     }
 }
 
@@ -599,7 +663,24 @@ impl Stream for ExecutionRecordingStream {
     type Item = Result<RecordBatch>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.project().inner.poll_next(cx)
+        let this = self.project();
+        let result = this.inner.poll_next(cx);
+        if !*this.finished
+            && let Some(metrics) = this.export_metrics
+        {
+            match &result {
+                Poll::Ready(None) => {
+                    *this.finished = true;
+                    metrics.add(ExecutionMetric::StreamsCompleted);
+                }
+                Poll::Ready(Some(Err(_))) => {
+                    *this.finished = true;
+                    metrics.add(ExecutionMetric::StreamsFailed);
+                }
+                _ => {}
+            }
+        }
+        result
     }
 }
 
@@ -607,7 +688,14 @@ impl Stream for ExecutionRecordingStream {
 impl PinnedDrop for ExecutionRecordingStream {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
-        this.recorders.finish_stream();
+        if !*this.finished
+            && let Some(metrics) = this.export_metrics
+        {
+            metrics.add(ExecutionMetric::StreamsCancelled);
+        }
+        if let Some(recorders) = this.recorders {
+            recorders.finish_stream();
+        }
     }
 }
 
@@ -841,7 +929,7 @@ mod tests {
         for (inner, expected) in cases {
             let plan = InstrumentedExec::new(
                 inner,
-                Arc::new(Span::none),
+                Some(Arc::new(Span::none)),
                 &InstrumentationOptions::default(),
             );
             assert_eq!(plan.limit_behavior(), expected);
@@ -968,13 +1056,13 @@ mod tests {
     ) -> InstrumentedExec {
         InstrumentedExec::new(
             two_partition_inner(),
-            Arc::new(|| {
+            Some(Arc::new(|| {
                 tracing::info_span!(
                     "InstrumentedExec",
                     datafusion.preview = field::Empty,
                     datafusion.metrics.output_rows = field::Empty,
                 )
-            }),
+            })),
             options,
         )
     }
@@ -1210,7 +1298,7 @@ mod tests {
         with_span_capture(|capture| async move {
             let plan = InstrumentedExec::new(
                 Arc::new(FailFirstExecute::new(two_partition_inner())),
-                Arc::new(|| tracing::info_span!("InstrumentedExec")),
+                Some(Arc::new(|| tracing::info_span!("InstrumentedExec"))),
                 &InstrumentationOptions::default(),
             );
             let task_ctx = Arc::new(TaskContext::default());
