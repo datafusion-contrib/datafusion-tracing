@@ -17,34 +17,51 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
+use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::arrow::{
-    compute::concat_batches, datatypes::SchemaRef, record_batch::RecordBatch,
-};
 use datafusion::common::Result as DataFusionResult;
-use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream};
-use futures::Stream;
-use pin_project::{pin_project, pinned_drop};
-use std::{
-    pin::Pin,
-    sync::{Arc, OnceLock},
-    task::{Context, Poll},
-};
+use std::sync::{Arc, OnceLock};
 use tracing::Span;
 
 pub type PreviewFn = dyn Fn(&RecordBatch) -> Result<String, ArrowError> + Send + Sync;
 
-/// Stores up to the first `limit` rows for preview.
+/// Stores up to the first `limit` rows per partition for preview.
 pub(crate) struct PreviewRecorder {
-    span: Span,
     limit: usize,
     partition_previews: Vec<OnceLock<RecordBatch>>,
     preview_fn: Arc<PreviewFn>,
 }
 
-impl Drop for PreviewRecorder {
-    fn drop(&mut self) {
+impl PreviewRecorder {
+    /// Returns a new builder for creating a `PreviewRecorder`.
+    pub fn builder(partition_count: usize) -> PreviewRecorderBuilder {
+        PreviewRecorderBuilder {
+            partition_count,
+            limit: None,
+            preview_fn: Arc::new(default_preview_fn),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn store_partition_preview(&self, partition: usize, preview_batch: RecordBatch) {
+        self.partition_previews[partition]
+            .set(preview_batch)
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    "Failed to set preview batch for partition {}: {:?}",
+                    partition,
+                    e
+                )
+            });
+    }
+
+    /// Concatenates partition previews, formats up to `limit` rows, and records `datafusion.preview`.
+    pub fn record(&self, span: &Span) {
         // Collect each partition's preview batch.
         let preview_batches: Vec<_> = self
             .partition_previews
@@ -65,8 +82,7 @@ impl Drop for PreviewRecorder {
             match self.preview_fn.as_ref()(&sliced) {
                 Ok(preview_str) => {
                     // Record the preview string in the span.
-                    self.span
-                        .record("datafusion.preview", preview_str.to_string());
+                    span.record("datafusion.preview", preview_str.to_string());
                 }
                 Err(e) => {
                     // Warn that formatting failed
@@ -77,90 +93,50 @@ impl Drop for PreviewRecorder {
     }
 }
 
-#[pin_project(PinnedDrop)]
-pub(crate) struct PreviewRecordingStream {
-    #[pin]
-    inner: SendableRecordBatchStream,
+/// Per-partition preview buffer updated inline by `InstrumentedRecordBatchStream`.
+pub(crate) struct PartitionPreview {
     partition: usize,
     stored_rows: usize,
     limit: usize,
     preview_batch: Option<RecordBatch>,
-    preview_recorder: Arc<PreviewRecorder>,
 }
 
-impl PreviewRecordingStream {
-    pub fn new(
-        inner: SendableRecordBatchStream,
-        preview_recorder: Arc<PreviewRecorder>,
-        partition: usize,
-    ) -> Self {
+impl PartitionPreview {
+    pub fn new(partition: usize, limit: usize) -> Self {
         Self {
-            inner,
             partition,
             stored_rows: 0,
-            limit: preview_recorder.limit,
+            limit,
             preview_batch: None,
-            preview_recorder,
         }
     }
-}
 
-impl Stream for PreviewRecordingStream {
-    type Item = DataFusionResult<RecordBatch>;
+    pub fn record_batch(&mut self, batch: &RecordBatch) -> DataFusionResult<()> {
+        // If there's capacity left in the preview, store up to `limit` rows.
+        if self.stored_rows < self.limit {
+            let needed = self.limit - self.stored_rows;
+            let to_store = needed.min(batch.num_rows());
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let mut this = self.project();
-
-        match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(batch))) => {
-                // If there's capacity left in the preview, store up to `limit` rows.
-                if *this.stored_rows < *this.limit {
-                    let needed = *this.limit - *this.stored_rows;
-                    let to_store = needed.min(batch.num_rows());
-
-                    if to_store > 0 {
-                        let batch_slice = batch.slice(0, to_store);
-                        if let Some(preview_batch) = &this.preview_batch {
-                            this.preview_batch.replace(concat_batches(
-                                &preview_batch.schema(),
-                                [preview_batch, &batch_slice],
-                            )?);
-                        } else {
-                            this.preview_batch.replace(batch_slice);
-                        }
-                        *this.stored_rows += to_store;
-                    }
+            if to_store > 0 {
+                let batch_slice = batch.slice(0, to_store);
+                if let Some(preview_batch) = &self.preview_batch {
+                    self.preview_batch.replace(concat_batches(
+                        &preview_batch.schema(),
+                        [preview_batch, &batch_slice],
+                    )?);
+                } else {
+                    self.preview_batch.replace(batch_slice);
                 }
-                Poll::Ready(Some(Ok(batch)))
+                self.stored_rows += to_store;
             }
-            // Forward errors and EOF as-is.
-            other => other,
         }
+        Ok(())
     }
-}
 
-#[pinned_drop]
-impl PinnedDrop for PreviewRecordingStream {
-    fn drop(self: Pin<&mut Self>) {
-        let this = self.project();
-        if let Some(preview_batch) = this.preview_batch.take() {
-            // Store the preview batch in the recorder (set only once).
-            this.preview_recorder.partition_previews[*this.partition]
-                .set(preview_batch)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        "Failed to set preview batch for partition {}: {:?}",
-                        this.partition,
-                        e
-                    )
-                });
+    pub fn finish(&mut self, recorder: &PreviewRecorder) {
+        if let Some(preview_batch) = self.preview_batch.take() {
+            recorder.store_partition_preview(self.partition, preview_batch);
         }
-    }
-}
-
-impl RecordBatchStream for PreviewRecordingStream {
-    fn schema(&self) -> SchemaRef {
-        self.inner.schema()
     }
 }
 
@@ -168,20 +144,8 @@ fn default_preview_fn(batch: &RecordBatch) -> Result<String, ArrowError> {
     pretty_format_batches(std::slice::from_ref(batch)).map(|b| b.to_string())
 }
 
-impl PreviewRecorder {
-    /// Returns a new builder for creating a `PreviewRecorder`.
-    pub fn builder(span: Span, partition_count: usize) -> PreviewRecorderBuilder {
-        PreviewRecorderBuilder {
-            span,
-            partition_count,
-            limit: None,
-            preview_fn: Arc::new(default_preview_fn),
-        }
-    }
-}
 /// Builder for [`PreviewRecorder`].
-pub struct PreviewRecorderBuilder {
-    span: Span,
+pub(crate) struct PreviewRecorderBuilder {
     partition_count: usize,
     limit: Option<usize>,
     preview_fn: Arc<PreviewFn>,
@@ -202,11 +166,9 @@ impl PreviewRecorderBuilder {
         self
     }
 
-    /// Build the `PreviewRecorder`, returning a `DataFusionResult`
-    /// which is `Ok` if all required fields were set or an `Err` if any are missing.
+    /// Build the `PreviewRecorder`.
     pub fn build(self) -> PreviewRecorder {
         PreviewRecorder {
-            span: self.span,
             limit: self.limit.unwrap_or_default(),
             partition_previews: (0..self.partition_count)
                 .map(|_| OnceLock::new())

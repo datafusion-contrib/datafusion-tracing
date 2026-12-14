@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Configuration options for instrumented execution plans.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InstrumentationOptions {
     /// Whether to record metrics during execution.
     pub record_metrics: bool,
@@ -41,6 +41,33 @@ pub struct InstrumentationOptions {
     ///
     /// This can be used to store arbitrary key-value pairs relevant to instrumentation or metadata.
     pub custom_fields: HashMap<String, String>,
+
+    /// Whether to enter the operator's span on every `Stream::poll_next` call.
+    ///
+    /// Defaults to `true` so child spans and events created lazily during polling
+    /// (such as instrumented object store requests or recursive query iterations)
+    /// are parented under the operator's span.
+    ///
+    /// Set to `false` to avoid entering and exiting the shared operator span on every
+    /// poll across concurrent partitions, eliminating per-poll lock contention on
+    /// span extensions in tracing subscribers (such as `tracing-opentelemetry`).
+    /// When `false`, the operator span is still entered during `ExecutionPlan::execute`
+    /// (preserving the operator span hierarchy for eager child execution) and refreshed
+    /// once when all partition streams finish so exported span end timestamps cover
+    /// the full stream lifetime.
+    pub enter_span_on_poll: bool,
+}
+
+impl Default for InstrumentationOptions {
+    fn default() -> Self {
+        Self {
+            record_metrics: false,
+            preview_limit: 0,
+            preview_fn: None,
+            custom_fields: HashMap::new(),
+            enter_span_on_poll: true,
+        }
+    }
 }
 
 impl std::fmt::Debug for InstrumentationOptions {
@@ -57,6 +84,7 @@ impl std::fmt::Debug for InstrumentationOptions {
                 },
             )
             .field("custom_fields", &self.custom_fields)
+            .field("enter_span_on_poll", &self.enter_span_on_poll)
             .finish()
     }
 }
@@ -69,12 +97,24 @@ impl InstrumentationOptions {
 }
 
 /// The builder for `InstrumentationOptions`.
-#[derive(Default)]
 pub struct InstrumentationOptionsBuilder {
     record_metrics: bool,
     preview_limit: usize,
     preview_fn: Option<Arc<PreviewFn>>,
     custom_fields: HashMap<String, String>,
+    enter_span_on_poll: bool,
+}
+
+impl Default for InstrumentationOptionsBuilder {
+    fn default() -> Self {
+        Self {
+            record_metrics: false,
+            preview_limit: 0,
+            preview_fn: None,
+            custom_fields: HashMap::new(),
+            enter_span_on_poll: true,
+        }
+    }
 }
 
 impl InstrumentationOptionsBuilder {
@@ -113,6 +153,16 @@ impl InstrumentationOptionsBuilder {
         self
     }
 
+    /// Sets whether to enter the operator's span on every `Stream::poll_next` call.
+    ///
+    /// Defaults to `true`. Set to `false` to avoid per-poll span entry contention
+    /// across concurrent partitions while keeping operator-level spans, metrics,
+    /// previews, and stream-lifetime end timestamps.
+    pub fn enter_span_on_poll(mut self, enter: bool) -> Self {
+        self.enter_span_on_poll = enter;
+        self
+    }
+
     /// Consumes the builder and creates an `InstrumentationOptions` instance.
     pub fn build(self) -> InstrumentationOptions {
         InstrumentationOptions {
@@ -120,6 +170,7 @@ impl InstrumentationOptionsBuilder {
             preview_limit: self.preview_limit,
             preview_fn: self.preview_fn,
             custom_fields: self.custom_fields,
+            enter_span_on_poll: self.enter_span_on_poll,
         }
     }
 }

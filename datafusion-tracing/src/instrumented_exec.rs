@@ -18,10 +18,10 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025 Datadog, Inc.
 
 use crate::{
-    metrics::{MetricsRecorder, MetricsRecordingStream},
-    node::{NodeRecorder, NodeRecordingStream},
+    metrics::MetricsRecorder,
+    node::NodeRecorder,
     options::InstrumentationOptions,
-    preview::{PreviewFn, PreviewRecorder, PreviewRecordingStream},
+    preview::{PartitionPreview, PreviewFn, PreviewRecorder},
 };
 use datafusion::{
     arrow::{array::RecordBatch, datatypes::SchemaRef},
@@ -42,7 +42,6 @@ use datafusion::{
         metrics::MetricsSet,
         projection::ProjectionExec,
         sort_pushdown::SortOrderPushdownResult,
-        stream::RecordBatchStreamAdapter,
     },
 };
 use delegate::delegate;
@@ -60,7 +59,6 @@ use std::{
     task::{Context, Poll},
 };
 use tracing::{Id, Span, field};
-use tracing_futures::Instrument;
 
 /// Type alias for a function that creates a tracing span.
 pub(crate) type SpanCreateFn = dyn Fn() -> Span + Send + Sync;
@@ -74,6 +72,7 @@ pub struct InstrumentedExec {
 
     preview_limit: usize,
     preview_fn: Option<Arc<PreviewFn>>,
+    enter_span_on_poll: bool,
 
     /// Shared recorder groups for active executions of this plan node.
     ///
@@ -108,6 +107,7 @@ impl InstrumentedExec {
             record_metrics: options.record_metrics,
             preview_limit: options.preview_limit,
             preview_fn: options.preview_fn.clone(),
+            enter_span_on_poll: options.enter_span_on_poll,
             recorders: Arc::new(Mutex::new(Vec::new())),
             span_create_fn,
         }
@@ -126,6 +126,7 @@ impl InstrumentedExec {
                 preview_limit: self.preview_limit,
                 preview_fn: self.preview_fn.clone(),
                 custom_fields: HashMap::new(), // custom fields are not used by `InstrumentedExec`, only by the higher-level `instrument_with_spans` macro family
+                enter_span_on_poll: self.enter_span_on_poll,
             },
         ))
     }
@@ -154,7 +155,7 @@ impl InstrumentedExec {
         let span = self.create_populated_span();
         let preview_recorder = (self.preview_limit > 0).then(|| {
             let partition_count = self.inner.output_partitioning().partition_count();
-            PreviewRecorder::builder(span.clone(), partition_count)
+            PreviewRecorder::builder(partition_count)
                 .limit(self.preview_limit)
                 .preview_fn(self.preview_fn.clone())
                 .build()
@@ -164,59 +165,15 @@ impl InstrumentedExec {
             parent_span_id,
             context,
             partition,
-            NodeRecorder::new(self.inner.clone(), span.clone()),
+            span,
+            self.enter_span_on_poll,
+            NodeRecorder::new(self.inner.clone()),
             self.record_metrics
-                .then(|| MetricsRecorder::new(self.inner.clone(), span.clone())),
+                .then(|| MetricsRecorder::new(self.inner.clone())),
             preview_recorder,
         ));
         groups.push(recorders.clone());
         recorders
-    }
-
-    /// Wraps the given stream so recorder state for this partition is released
-    /// after the stream is dropped.
-    fn execution_recording_stream(
-        &self,
-        inner_stream: SendableRecordBatchStream,
-        recorders: Arc<ExecutionRecorders>,
-    ) -> SendableRecordBatchStream {
-        Box::pin(ExecutionRecordingStream::new(inner_stream, recorders))
-    }
-
-    /// Wraps the given stream with a completion recorder so fields that are only
-    /// fully qualified after execution (such as `datafusion.node`) are recorded
-    /// once all partitions have finished executing.
-    fn node_recording_stream(
-        &self,
-        inner_stream: SendableRecordBatchStream,
-        recorder: Arc<NodeRecorder>,
-    ) -> SendableRecordBatchStream {
-        Box::pin(NodeRecordingStream::new(inner_stream, recorder))
-    }
-
-    /// Wraps the given stream with metrics recording.
-    /// Metrics are aggregated across all partitions before being reported.
-    fn metrics_recording_stream(
-        &self,
-        inner_stream: SendableRecordBatchStream,
-        recorder: Arc<MetricsRecorder>,
-    ) -> SendableRecordBatchStream {
-        Box::pin(MetricsRecordingStream::new(inner_stream, recorder))
-    }
-
-    /// Wraps the given stream with batch preview recording.
-    /// The preview limit is applied globally across all partitions before the preview is reported.
-    fn preview_recording_stream(
-        &self,
-        inner_stream: SendableRecordBatchStream,
-        recorder: Arc<PreviewRecorder>,
-        partition: usize,
-    ) -> SendableRecordBatchStream {
-        Box::pin(PreviewRecordingStream::new(
-            inner_stream,
-            recorder,
-            partition,
-        ))
     }
 
     /// Creates a tracing span populated with metadata about the execution plan.
@@ -457,9 +414,10 @@ impl ExecutionPlan for InstrumentedExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let recorders = self.reserve_recorders(context.clone(), partition);
-        let span = recorders.span();
 
-        let inner_stream = match span.in_scope(|| self.inner.execute(partition, context))
+        let inner_stream = match recorders
+            .span()
+            .in_scope(|| self.inner.execute(partition, context))
         {
             Ok(stream) => stream,
             Err(error) => {
@@ -468,33 +426,17 @@ impl ExecutionPlan for InstrumentedExec {
             }
         };
 
-        // Wrap the stream with node recording so `datafusion.node` is recorded only after
-        // completion, once it is fully qualified.
-        let node_stream =
-            self.node_recording_stream(inner_stream, recorders.node_recorder.clone());
+        let preview = recorders
+            .preview_recorder
+            .as_ref()
+            .map(|recorder| PartitionPreview::new(partition, recorder.limit()));
 
-        // Wrap the stream with metrics recording capability (only if inner metrics are available).
-        let metrics_stream = if let Some(metrics_recorder) = &recorders.metrics_recorder {
-            self.metrics_recording_stream(node_stream, metrics_recorder.clone())
-        } else {
-            node_stream
-        };
-
-        // Wrap the stream with batch preview recording (only if preview limit is set).
-        let preview_stream = if let Some(preview_recorder) = &recorders.preview_recorder {
-            self.preview_recording_stream(
-                metrics_stream,
-                preview_recorder.clone(),
-                partition,
-            )
-        } else {
-            metrics_stream
-        };
-        let recording_stream = self.execution_recording_stream(preview_stream, recorders);
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(Box::pin(InstrumentedRecordBatchStream::new(
+            inner_stream,
             self.inner.schema(),
-            recording_stream.instrument(span),
+            preview,
+            recorders,
+            self.enter_span_on_poll,
         )))
     }
 }
@@ -505,17 +447,22 @@ struct ExecutionRecorders {
     context: Arc<TaskContext>,
     seen_partitions: Mutex<HashSet<usize>>,
     active_streams: AtomicUsize,
-    node_recorder: Arc<NodeRecorder>,
-    metrics_recorder: Option<Arc<MetricsRecorder>>,
-    preview_recorder: Option<Arc<PreviewRecorder>>,
+    enter_span_on_poll: bool,
+    preview_recorder: Option<PreviewRecorder>,
+    metrics_recorder: Option<MetricsRecorder>,
+    node_recorder: NodeRecorder,
+    span: Span,
 }
 
 impl ExecutionRecorders {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         slot: Weak<Mutex<Vec<Arc<ExecutionRecorders>>>>,
         parent_span_id: Option<Id>,
         context: Arc<TaskContext>,
         partition: usize,
+        span: Span,
+        enter_span_on_poll: bool,
         node_recorder: NodeRecorder,
         metrics_recorder: Option<MetricsRecorder>,
         preview_recorder: Option<PreviewRecorder>,
@@ -526,14 +473,16 @@ impl ExecutionRecorders {
             context,
             seen_partitions: Mutex::new(HashSet::from([partition])),
             active_streams: AtomicUsize::new(1),
-            node_recorder: Arc::new(node_recorder),
-            metrics_recorder: metrics_recorder.map(Arc::new),
-            preview_recorder: preview_recorder.map(Arc::new),
+            enter_span_on_poll,
+            preview_recorder,
+            metrics_recorder,
+            node_recorder,
+            span,
         }
     }
 
-    fn span(&self) -> Span {
-        self.node_recorder.span()
+    fn span(&self) -> &Span {
+        &self.span
     }
 
     fn is_same_execution(
@@ -582,38 +531,96 @@ impl ExecutionRecorders {
     }
 }
 
-#[pin_project(PinnedDrop)]
-struct ExecutionRecordingStream {
-    #[pin]
-    inner: SendableRecordBatchStream,
-    recorders: Arc<ExecutionRecorders>,
-}
+impl Drop for ExecutionRecorders {
+    fn drop(&mut self) {
+        if let Some(preview_recorder) = &self.preview_recorder {
+            preview_recorder.record(&self.span);
+        }
+        if let Some(metrics_recorder) = &self.metrics_recorder {
+            metrics_recorder.record(&self.span);
+        }
+        self.node_recorder.record(&self.span);
 
-impl ExecutionRecordingStream {
-    fn new(inner: SendableRecordBatchStream, recorders: Arc<ExecutionRecorders>) -> Self {
-        Self { inner, recorders }
+        if !self.enter_span_on_poll {
+            // Touch the span once on final completion so tracing subscribers that
+            // cache the last `on_exit` timestamp (such as `tracing-opentelemetry`)
+            // export the full stream lifetime instead of only `ExecutionPlan::execute`.
+            let _ = self.span.enter();
+        }
     }
 }
 
-impl Stream for ExecutionRecordingStream {
+/// A single stream wrapper that handles per-poll span entry (when enabled),
+/// preview capture, and recorder lifecycle cleanup with one heap allocation
+/// and one dynamic dispatch hop.
+#[pin_project(PinnedDrop)]
+struct InstrumentedRecordBatchStream {
+    #[pin]
+    inner: SendableRecordBatchStream,
+    schema: SchemaRef,
+    preview: Option<PartitionPreview>,
+    recorders: Arc<ExecutionRecorders>,
+    enter_span_on_poll: bool,
+}
+
+impl InstrumentedRecordBatchStream {
+    fn new(
+        inner: SendableRecordBatchStream,
+        schema: SchemaRef,
+        preview: Option<PartitionPreview>,
+        recorders: Arc<ExecutionRecorders>,
+        enter_span_on_poll: bool,
+    ) -> Self {
+        Self {
+            inner,
+            schema,
+            preview,
+            recorders,
+            enter_span_on_poll,
+        }
+    }
+}
+
+impl Stream for InstrumentedRecordBatchStream {
     type Item = Result<RecordBatch>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.project().inner.poll_next(cx)
+        let mut this = self.project();
+        let _entered = this
+            .enter_span_on_poll
+            .then(|| this.recorders.span().enter());
+        let poll = this.inner.as_mut().poll_next(cx);
+
+        if let Some(preview) = this.preview.as_mut()
+            && let Poll::Ready(Some(Ok(batch))) = &poll
+        {
+            preview.record_batch(batch)?;
+        }
+
+        poll
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
     }
 }
 
 #[pinned_drop]
-impl PinnedDrop for ExecutionRecordingStream {
+impl PinnedDrop for InstrumentedRecordBatchStream {
     fn drop(self: Pin<&mut Self>) {
         let this = self.project();
+        if let Some(preview) = this.preview.as_mut()
+            && let Some(preview_recorder) = &this.recorders.preview_recorder
+        {
+            preview.finish(preview_recorder);
+        }
         this.recorders.finish_stream();
     }
 }
 
-impl RecordBatchStream for ExecutionRecordingStream {
+impl RecordBatchStream for InstrumentedRecordBatchStream {
     fn schema(&self) -> SchemaRef {
-        self.inner.schema()
+        Arc::clone(&self.schema)
     }
 }
 
@@ -683,6 +690,15 @@ mod tests {
                 .count()
         }
 
+        fn entered(&self, name: &str) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "enter" && e.name == name)
+                .count()
+        }
+
         fn closed(&self, name: &str) -> usize {
             self.0
                 .lock()
@@ -742,6 +758,20 @@ mod tests {
             {
                 fields.0.extend(visitor.0);
             }
+        }
+
+        fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+            let name = ctx
+                .span(id)
+                .and_then(|span| {
+                    span.extensions().get::<CapturedName>().map(|n| n.0.clone())
+                })
+                .unwrap_or_default();
+            self.0.lock().unwrap().push(SpanEvent {
+                kind: "enter",
+                name,
+                fields: HashMap::new(),
+            });
         }
 
         fn on_close(&self, id: Id, ctx: Context<'_, S>) {
@@ -1379,6 +1409,79 @@ mod tests {
             assert!(
                 output_rows.iter().any(|value| value == "1"),
                 "stream group close should record native DataFusion output row metrics"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn enter_span_on_poll_controls_per_poll_span_entry() {
+        assert!(InstrumentationOptions::default().enter_span_on_poll);
+        assert!(InstrumentationOptions::builder().build().enter_span_on_poll);
+
+        for enter_on_poll in [true, false] {
+            with_span_capture(|capture| async move {
+                let options = InstrumentationOptions::builder()
+                    .preview_limit(5)
+                    .enter_span_on_poll(enter_on_poll)
+                    .build();
+                let plan = two_partition_plan_with_options(&options);
+                let task_ctx = Arc::new(TaskContext::default());
+                let mut streams: Vec<_> = (0..2)
+                    .map(|part| plan.execute(part, task_ctx.clone()).unwrap())
+                    .collect();
+
+                // One span enter per partition during execute().
+                assert_eq!(capture.entered("InstrumentedExec"), 2);
+
+                for stream in &mut streams {
+                    while let Some(batch) = stream.next().await {
+                        batch.unwrap();
+                    }
+                }
+
+                // 2 partitions * (1 batch + EOF) = 4 poll enters when enabled; 0 when disabled.
+                assert_eq!(
+                    capture.entered("InstrumentedExec"),
+                    if enter_on_poll { 6 } else { 2 }
+                );
+
+                drop(streams);
+                // When disabled, drop touches the span once to refresh its end timestamp.
+                assert_eq!(
+                    capture.entered("InstrumentedExec"),
+                    if enter_on_poll { 6 } else { 3 }
+                );
+                assert_eq!(capture.closed("InstrumentedExec"), 1);
+                assert_eq!(
+                    capture
+                        .closed_field_values("InstrumentedExec", "datafusion.preview")
+                        .len(),
+                    1
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_span_on_poll_false_records_metrics() {
+        with_span_capture(|capture| async move {
+            let options = InstrumentationOptions::builder()
+                .record_metrics(true)
+                .enter_span_on_poll(false)
+                .build();
+            let ctx = make_ctx_with_options(options).await;
+            ctx.sql("SELECT 1").await.unwrap().collect().await.unwrap();
+
+            assert!(
+                capture
+                    .closed_field_values(
+                        "InstrumentedExec",
+                        "datafusion.metrics.output_rows",
+                    )
+                    .iter()
+                    .any(|v| v == "1")
             );
         })
         .await;

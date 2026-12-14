@@ -33,6 +33,9 @@
 /// - `preview_fn`: Provide an optional callback for formatting previewed batches.
 ///   If unspecified, [`datafusion::arrow::util::pretty::pretty_format_batches`] will be used.
 /// - `custom_fields`: Provide custom key-value pairs for additional span metadata.
+/// - `enter_span_on_poll`: Enable or disable entering the operator span on every `Stream::poll_next`
+///   call (defaults to `true`; set to `false` to avoid per-poll span lock contention across
+///   concurrent partitions).
 ///
 /// # Span Fields
 ///
